@@ -5,8 +5,7 @@ import ChatSend from '../../assets/icons/ChatSend.svg';
 import Report from '../../components/Chat/Report';
 import PostDetail from '../../components/Chat/PostDetail';
 import CommentList from '../../components/Chat/CommentList';
-import { createComment, getPostDetail } from '../../api/Chat/CommentsApi';
-import { canWritePost } from '../../utils/guestSession';
+import { getPostDetail, createPost } from '../../api/Chat/CommentsApi';
 import {
   Wrapper,
   Header,
@@ -15,7 +14,7 @@ import {
   CommentInputBox,
   Input,
   Arrow,
-} from '../../components/Chat//Comments.styles';
+} from '../../components/Chat/Comments.styles';
 
 export default function Comments() {
   const navigate = useNavigate();
@@ -37,61 +36,86 @@ export default function Comments() {
   const postId = params.postId;
 
   const [post, setPost] = useState(initialPost);
+  const [loading, setLoading] = useState(!initialPost);
+
+  // 댓글, 좋아요, 투표 상태
   const [comments, setComments] = useState(initialPost?.comments || []);
-  const [newComment, setNewComment] = useState('');
-  const [likes, setLikes] = useState(initialPost?.likeCount || initialPost?.like || 0);
-  const [liked, setLiked] = useState(false);
-  const [isReportOpen, setIsReportOpen] = useState(false);
+  const [likes, setLikes] = useState(initialPost?.like || 0);
   const [pollVotes, setPollVotes] = useState(null);
-  const [isSubmitting, setIsSubmitting] = useState(false);
   const [commentLikes, setCommentLikes] = useState(
-    (initialPost?.comments || []).map(() => ({ liked: false, count: 0 }))
+    initialPost?.comments?.map(() => ({ liked: false, count: 0 })) || []
   );
 
-  // 게시글 상세 정보 가져오기
-  useEffect(() => {
-    const fetchPostDetail = async () => {
-      if (!postId) return;
-      
-      try {
-        const response = await getPostDetail(slug, postId);
-        const postData = response.data;
-        setPost(postData);
-        const fetchedComments = postData.comments || [];
-        setComments(fetchedComments);
-        setLikes(postData.likeCount || 0);
-        setCommentLikes(fetchedComments.map(comment => ({ 
-          liked: false, 
-          count: comment.likeCount || 0 
-        })));
-      } catch (error) {
-        console.error('게시글 상세 정보 가져오기 실패:', error);
-      }
-    };
+  // 추가 상태들
+  const [isReportOpen, setIsReportOpen] = useState(false);
+  const [reportTarget, setReportTarget] = useState(null); // 신고 대상 정보
+  const [liked, setLiked] = useState(false);
+  const [newComment, setNewComment] = useState('');
 
-    if (!initialPost && postId) {
+  useEffect(() => {
+    if (!initialPost) {
+      const fetchPostDetail = async () => {
+        try {
+          setLoading(true);
+          const res = await getPostDetail(slug, postId);
+          console.log('받아온 데이터:', res.data.post);
+          setPost(res.data.post);
+        } catch (error) {
+          console.error('게시글 상세 조회 실패:', error);
+        } finally {
+          setLoading(false);
+        }
+      };
       fetchPostDetail();
-    } else if (initialPost) {
-      // initialPost가 있을 때도 댓글 좋아요 수 초기화
-      const initialComments = initialPost.comments || [];
-      setCommentLikes(initialComments.map(comment => ({ 
-        liked: false, 
-        count: comment.likeCount || 0 
-      })));
     }
-  }, [postId, slug, initialPost]);
+  }, [slug, postId, initialPost]);
 
   useEffect(() => {
-    if (post?.content && Array.isArray(post.content)) {
+    console.log('post 상태 변경:', post);
+    setComments(post?.comments || []);
+    setLikes(post?.like || 0);
+    setCommentLikes(post?.comments?.map(() => ({ liked: false, count: 0 })) || []);
+  }, [post]);
+
+  useEffect(() => {
+    setComments(post?.comments || []);
+    setLikes(post?.like || 0);
+    setCommentLikes(post?.comments?.map(() => ({ liked: false, count: 0 })) || []);
+
+    if (Array.isArray(post?.content)) {
       const pollItem = post.content.find(item => item.type === 'poll');
-      if (pollItem?.data) {
-        setPollVotes(pollItem.data.votes || []);
-      }
+      setPollVotes(pollItem?.data?.votes || []);
+    } else {
+      setPollVotes(null);
     }
   }, [post]);
 
-  const openReport = () => setIsReportOpen(true);
-  const closeReport = () => setIsReportOpen(false);
+  if (loading) return <div>로딩 중...</div>;
+  if (!post) return <div>게시글 정보를 불러올 수 없습니다.</div>;
+
+  // 게시글 신고
+  const openPostReport = () => {
+    setReportTarget({
+      targetId: post.id,
+      targetType: 'post',
+    });
+    setIsReportOpen(true);
+  };
+
+  // 댓글 신고
+  const openCommentReport = commentId => {
+    setReportTarget({
+      targetId: commentId,
+      targetType: 'comment',
+      postId: post.id, // 댓글이 속한 게시글 ID
+    });
+    setIsReportOpen(true);
+  };
+
+  const closeReport = () => {
+    setIsReportOpen(false);
+    setReportTarget(null);
+  };
 
   const handleCommentLike = index => {
     setCommentLikes(prev => {
@@ -105,55 +129,37 @@ export default function Comments() {
     });
   };
 
+  // 댓글 추가 시 createPost 호출하여 서버에 저장하고 댓글 리스트 갱신
   const handleAddComment = async () => {
-    if (!canWritePost()) {
-      alert('댓글을 작성하려면 로그인이 필요합니다. 로그인해주세요.');
-      return;
-    }
     if (!newComment.trim()) return;
-    if (isSubmitting) return;
 
-    setIsSubmitting(true);
+    const newEntry = {
+      nickname: '나',
+      text: newComment,
+      time: '방금 전',
+      isMine: true,
+    };
 
     try {
-      const formData = new FormData();
-      formData.append('content', newComment.trim());
+      // API에 보낼 데이터 형태에 맞게 조정 필요
+      const postData = {
+        ...post,
+        comments: [...comments, newEntry], // 기존 댓글에 새 댓글 추가
+      };
 
-      const commentResponse = await createComment(slug, postId, formData);
-      const newCommentData = commentResponse.data;
-      
-      // 입력 필드 초기화
+      // createPost 호출 (slug, postData 전달)
+      const response = await createPost(slug, postData);
+
+      // 응답에 새 댓글 포함되어 있다고 가정하고 상태 갱신
+      setComments(response.data.post.comments || []);
+      setCommentLikes(prev => [...prev, { liked: false, count: 0 }]);
       setNewComment('');
 
-      // 응답 데이터가 있으면 댓글 목록에 추가
-      if (newCommentData && newCommentData.id) {
-        // 새 댓글을 목록에 추가
-        setComments(prev => [...prev, newCommentData]);
-        setCommentLikes(prev => [...prev, { 
-          liked: false, 
-          count: newCommentData.likeCount || 0 
-        }]);
-        
-        // 게시글의 댓글 수만 업데이트 (게시글 정보는 유지)
-        setPost(prev => prev ? { ...prev, commentCount: (prev.commentCount || 0) + 1 } : prev);
-      } else {
-        // 응답에 댓글 데이터가 없으면 게시글 상세 정보 새로고침
-        const postResponse = await getPostDetail(slug, postId);
-        const updatedPostData = postResponse.data;
-        setPost(updatedPostData);
-        const updatedComments = updatedPostData.comments || [];
-        setComments(updatedComments);
-        setCommentLikes(updatedComments.map(comment => ({ 
-          liked: false, 
-          count: comment.likeCount || 0 
-        })));
-      }
+      // 필요 시 post 상태도 업데이트
+      setPost(response.data.post);
     } catch (error) {
       console.error('댓글 작성 실패:', error);
-      console.error('에러 상세:', error.response?.data);
       alert('댓글 작성에 실패했습니다. 다시 시도해주세요.');
-    } finally {
-      setIsSubmitting(false);
     }
   };
 
@@ -170,9 +176,17 @@ export default function Comments() {
     });
   };
 
-  if (!post) {
-    return <div>게시글 정보를 불러올 수 없습니다. (id: {postId})</div>;
-  }
+  const handleEditPost = postId => {
+    navigate(`/${slug}/comments/${postId}/edit`, { state: { post } });
+  };
+
+  const handleDeletePost = postId => {
+    if (window.confirm('정말로 삭제하시겠습니까?')) {
+      console.log('삭제된 게시글 ID:', postId);
+      alert('게시글이 삭제되었습니다.');
+      navigate(-1);
+    }
+  };
 
   return (
     <>
@@ -192,28 +206,39 @@ export default function Comments() {
           pollVotes={pollVotes}
           onLike={handleLike}
           onPollVote={handlePollVote}
+          onEdit={handleEditPost}
+          onDelete={handleDeletePost}
+          onReport={openPostReport}
         />
 
         <CommentList
           comments={comments}
           commentLikes={commentLikes}
           onCommentLike={handleCommentLike}
-          onReport={openReport}
+          onReport={openCommentReport}
+          onPollVote={handlePollVote}
+          pollVotes={pollVotes}
         />
 
         <CommentInputBox>
           <Input
-            placeholder={canWritePost() ? '이야기에 반응해보세요' : '로그인 후 댓글을 작성할 수 있습니다'}
+            placeholder="이야기에 반응해보세요"
             value={newComment}
             onChange={e => setNewComment(e.target.value)}
             onKeyDown={e => e.key === 'Enter' && handleAddComment()}
-            disabled={!canWritePost()}
           />
           <Arrow onClick={handleAddComment} src={ChatSend} alt="send" />
         </CommentInputBox>
       </Wrapper>
 
-      {isReportOpen && <Report onClose={closeReport} />}
+      {isReportOpen && reportTarget && (
+        <Report
+          onClose={closeReport}
+          targetId={reportTarget.targetId}
+          targetType={reportTarget.targetType}
+          postId={reportTarget.postId}
+        />
+      )}
     </>
   );
 }
